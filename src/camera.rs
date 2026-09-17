@@ -7,6 +7,9 @@ use wgpu::util::DeviceExt;
 
 use crate::{bind_groups, shaders::bgroup_camera};
 
+const ZOOM_SPEED: f32 = 0.5;
+const MIN_DIST: f32 = 0.01;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArcBallCamera {
     pub params: ArcBallCameraParams,
@@ -107,7 +110,7 @@ impl ArcBallCameraParams {
         }
 
         let (_, scroll_y) = input.smooth_scroll_delta.into();
-        self.dist -= scroll_y * input.stable_dt;
+        self.dist = (self.dist - scroll_y * ZOOM_SPEED).max(MIN_DIST);
 
         self.fov_y_revs = (self.fov_y_revs / input.zoom_delta()).clamp(0.0001, 1. / 2.);
     }

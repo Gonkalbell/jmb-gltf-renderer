@@ -51,15 +51,23 @@ impl RendererApp {
                     .unwrap()
                     .join("model-index.json")
                     .unwrap();
-                let assets: Vec<ModelLinkInfo> =
-                    reqwest::get(url).await.unwrap().json().await.unwrap();
-                let assets = assets
-                    .into_iter()
-                    .filter(|m| m.tags.iter().any(|t| *t == "core"))
-                    .collect();
-                if let Ok(mut writer) = asset_list.write() {
-                    *writer = assets;
-                };
+                let assets = async {
+                    let response = reqwest::get(url).await?;
+                    anyhow::Ok(response.json::<Vec<ModelLinkInfo>>().await?)
+                }
+                .await;
+                match assets {
+                    Ok(assets) => {
+                        let assets = assets
+                            .into_iter()
+                            .filter(|m| m.tags.iter().any(|t| *t == "core"))
+                            .collect();
+                        if let Ok(mut writer) = asset_list.write() {
+                            *writer = assets;
+                        };
+                    }
+                    Err(e) => log::error!("failed to load model index: {e:#}"),
+                }
             });
         }
 
@@ -93,13 +101,16 @@ impl RendererApp {
                     .unwrap()
                     .join("AntiqueCamera/glTF-Binary/AntiqueCamera.glb")
                     .unwrap();
-                let loaded_asset =
-                    asset::load_asset(url, &device, &queue, target_format, loading_progress)
-                        .await
-                        .unwrap();
-                if let Ok(mut writer) = asset.write() {
-                    *writer = Some(loaded_asset);
-                };
+                match asset::load_asset(url, &device, &queue, target_format, loading_progress)
+                    .await
+                {
+                    Ok(loaded_asset) => {
+                        if let Ok(mut writer) = asset.write() {
+                            *writer = Some(loaded_asset);
+                        };
+                    }
+                    Err(e) => log::error!("failed to load initial asset: {e:#}"),
+                }
             });
         }
 
@@ -228,7 +239,7 @@ impl RendererApp {
                                     .unwrap();
                                 let loading_progress = self.loading_progress.clone();
                                 crate::spawn(async move {
-                                    let loaded_asset = asset::load_asset(
+                                    match asset::load_asset(
                                         url,
                                         &device,
                                         &queue,
@@ -236,10 +247,14 @@ impl RendererApp {
                                         loading_progress,
                                     )
                                     .await
-                                    .unwrap();
-                                    if let Ok(mut writer) = asset.write() {
-                                        *writer = Some(loaded_asset);
-                                    };
+                                    {
+                                        Ok(loaded_asset) => {
+                                            if let Ok(mut writer) = asset.write() {
+                                                *writer = Some(loaded_asset);
+                                            };
+                                        }
+                                        Err(e) => log::error!("failed to load asset: {e:#}"),
+                                    }
                                 });
                             }
                         }

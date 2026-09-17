@@ -236,14 +236,14 @@ pub async fn load_asset(
     );
     let default_sampler = device.create_sampler(&Default::default());
 
-    let defualt_material_data = scene::Material {
+    let default_material_data = scene::Material {
         base_color_factor: glam::Vec4::ONE,
         alpha_cutoff: 0.5,
         _pad_alpha_cutoff: Default::default(),
     };
     let default_material_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("Material Data"),
-        contents: bytemuck::bytes_of(&defualt_material_data),
+        contents: bytemuck::bytes_of(&default_material_data),
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::UNIFORM,
     });
     let default_material_bgroup = bind_groups::Material::from_bindings(
@@ -274,7 +274,7 @@ pub async fn load_asset(
         &mesh_instances,
         &materials,
         &default_material_bgroup,
-    );
+    )?;
 
     let mut asset_info = String::new();
     let json_asset = &doc.as_json().asset;
@@ -319,7 +319,7 @@ fn fixup_u8_index_buffers(
             let start = view.offset();
             let end = start + view.length();
             let u8_contents = &buffer_contents[view.buffer().index()][start..end];
-            let u16_contents: Vec<u16> = u8_contents.iter().map(|&b| b as u16).collect();
+            let u16_contents = u8_indices_to_u16(u8_contents);
 
             let u16_index_buffers = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: accessor.name(),
@@ -330,6 +330,20 @@ fn fixup_u8_index_buffers(
             buffer_slices[view.index()] =
                 OwnedBufferSlice::from_slice(&u16_index_buffers.slice(..));
         }
+    }
+}
+
+fn u8_indices_to_u16(u8_contents: &[u8]) -> Vec<u16> {
+    u8_contents.iter().map(|&b| b as u16).collect()
+}
+
+#[cfg(test)]
+mod u8_indices_to_u16_tests {
+    use super::u8_indices_to_u16;
+
+    #[test]
+    fn widens_each_byte() {
+        assert_eq!(u8_indices_to_u16(&[0u8, 1, 255, 128]), vec![0u16, 1, 255, 128]);
     }
 }
 
@@ -415,7 +429,7 @@ async fn generate_textures(
             height: dynamic_image.height(),
             ..Default::default()
         };
-        let mip_level_count = size.width.min(size.height).ilog2().max(1);
+        let mip_level_count = size.width.max(size.height).ilog2() + 1;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size,
@@ -527,6 +541,42 @@ fn generate_materials(
 #[derive(Hash, Eq, PartialEq, PartialOrd, Ord)]
 struct MeshIndex(usize);
 
+/// Computes the matrix that centers a scene's bounding box on the origin and scales it so its
+/// largest dimension is 1 unit.
+fn normalization_matrix(bbox_min: Vec3, bbox_max: Vec3) -> Mat4 {
+    let center = (bbox_min + bbox_max) * 0.5;
+    let extent = bbox_max - bbox_min;
+    let max_extent = extent.max_element();
+    let scale_factor = max_extent.recip();
+
+    Mat4::from_scale_rotation_translation(
+        Vec3::splat(scale_factor),
+        Quat::IDENTITY,
+        scale_factor * -center,
+    )
+}
+
+#[cfg(test)]
+mod normalization_matrix_tests {
+    use super::normalization_matrix;
+    use glam::Vec3;
+
+    #[test]
+    fn centers_and_scales_bounding_box_to_unit_extent() {
+        let bbox_min = Vec3::new(-1.0, 0.0, 4.0);
+        let bbox_max = Vec3::new(3.0, 8.0, 12.0);
+        let matrix = normalization_matrix(bbox_min, bbox_max);
+
+        let normalized_min = matrix.transform_point3(bbox_min);
+        let normalized_max = matrix.transform_point3(bbox_max);
+
+        // The bounding box's largest dimension (y and z, both 8 units) should map to unit length,
+        // and the box should be centered on the origin.
+        assert!(((normalized_max - normalized_min).abs().max_element() - 1.0).abs() < 1e-6);
+        assert!((normalized_min + normalized_max).length() < 1e-6);
+    }
+}
+
 fn generate_nodes(
     device: &wgpu::Device,
     doc: &gltf::Document,
@@ -555,16 +605,7 @@ fn generate_nodes(
             )
         });
 
-    let center = (bbox_min + bbox_max) * 0.5;
-    let extent = bbox_max - bbox_min;
-    let max_extent = extent.max_element();
-    let scale_factor = max_extent.recip();
-
-    let inv_bounding_box_matrix = Mat4::from_scale_rotation_translation(
-        Vec3::splat(scale_factor),
-        Quat::IDENTITY,
-        scale_factor * -center,
-    );
+    let inv_bounding_box_matrix = normalization_matrix(bbox_min, bbox_max);
 
     for transform in world_transforms.iter_mut() {
         *transform = inv_bounding_box_matrix * *transform;
@@ -618,7 +659,7 @@ fn generate_meshes(
     mesh_instances: &HashMap<MeshIndex, Range<u32>>,
     materials: &[bind_groups::Material],
     default_material_bgroup: &bind_groups::Material,
-) -> Vec<PipelineBatch> {
+) -> anyhow::Result<Vec<PipelineBatch>> {
     use gltf::mesh::Mode;
 
     let shader = scene::create_shader_module_embed_source(device);
@@ -666,7 +707,7 @@ fn generate_meshes(
             let vertex_count = doc_primitive
                 .attributes()
                 .next()
-                .expect("There should be at least one attribute for each primitive")
+                .ok_or_else(|| anyhow::anyhow!("primitive has no attributes"))?
                 .1
                 .count();
 
@@ -678,8 +719,14 @@ fn generate_meshes(
                     } else {
                         continue;
                     };
-                let view = accessor.view().unwrap();
-                let format = get_vertex_format(&accessor);
+                let view = accessor
+                    .view()
+                    .ok_or_else(|| anyhow::anyhow!("sparse accessors are not supported"))?;
+                let format = get_vertex_format(
+                    accessor.normalized(),
+                    accessor.data_type(),
+                    accessor.dimensions(),
+                )?;
                 let accessor_end = accessor.offset() as wgpu::BufferAddress + format.size();
                 let array_stride = view.stride().map(|s| s as _).unwrap_or(format.size());
                 let buf_slice = buffer_slices[view.index()].as_slice();
@@ -719,7 +766,7 @@ fn generate_meshes(
                     Mode::LineStrip => wgpu::PrimitiveTopology::LineStrip,
                     Mode::Triangles => wgpu::PrimitiveTopology::TriangleList,
                     Mode::TriangleStrip => wgpu::PrimitiveTopology::TriangleStrip,
-                    mode => unimplemented!("format {:?} not supported", mode),
+                    mode => anyhow::bail!("primitive mode {mode:?} not supported"),
                 },
                 cull_mode: if doc_primitive.material().double_sided() {
                     None
@@ -735,27 +782,33 @@ fn generate_meshes(
             };
 
             let mut draw_count = vertex_count as u32;
-            let index_data = doc_primitive.indices().map(|doc_indices| {
-                use gltf::accessor::DataType;
-                draw_count = doc_indices.count() as _;
-                let buffer_view = &buffer_slices[doc_indices.view().unwrap().index()].as_slice();
-                let (format, offset_multiplier) = match doc_indices.data_type() {
-                    // We replaced all u8 index buffers with u16s
-                    DataType::U8 => (wgpu::IndexFormat::Uint16, 2),
-                    DataType::U16 => (wgpu::IndexFormat::Uint16, 1),
-                    DataType::U32 => (wgpu::IndexFormat::Uint32, 1),
-                    t => unimplemented!("Index type {:?} is not supported", t),
-                };
-                let offset = offset_multiplier * doc_indices.offset() as wgpu::BufferAddress;
-                PrimitiveIndexData {
-                    buffer_slice: OwnedBufferSlice::from_slice(&buffer_view.slice(offset..)),
-                    format,
-                }
-            });
+            let index_data = doc_primitive
+                .indices()
+                .map(|doc_indices| {
+                    use gltf::accessor::DataType;
+                    draw_count = doc_indices.count() as _;
+                    let view = doc_indices
+                        .view()
+                        .ok_or_else(|| anyhow::anyhow!("sparse accessors are not supported"))?;
+                    let buffer_view = &buffer_slices[view.index()].as_slice();
+                    let (format, offset_multiplier) = match doc_indices.data_type() {
+                        // We replaced all u8 index buffers with u16s
+                        DataType::U8 => (wgpu::IndexFormat::Uint16, 2),
+                        DataType::U16 => (wgpu::IndexFormat::Uint16, 1),
+                        DataType::U32 => (wgpu::IndexFormat::Uint32, 1),
+                        t => anyhow::bail!("index type {t:?} not supported"),
+                    };
+                    let offset = offset_multiplier * doc_indices.offset() as wgpu::BufferAddress;
+                    Ok(PrimitiveIndexData {
+                        buffer_slice: OwnedBufferSlice::from_slice(&buffer_view.slice(offset..)),
+                        format,
+                    })
+                })
+                .transpose()?;
 
             let instances = mesh_instances
                 .get(&MeshIndex(doc_mesh.index()))
-                .unwrap()
+                .ok_or_else(|| anyhow::anyhow!("mesh {} has no instances", doc_mesh.index()))?
                 .clone();
 
             let pipeline_batch = pipeline_batches.entry(key).or_insert_with_key(|key| {
@@ -792,7 +845,7 @@ fn generate_meshes(
         }
     }
 
-    pipeline_batches.into_values().collect()
+    Ok(pipeline_batches.into_values().collect())
 }
 
 fn create_pipeline(
@@ -846,13 +899,13 @@ fn create_pipeline(
     })
 }
 
-fn get_vertex_format(accessor: &gltf::Accessor) -> wgpu::VertexFormat {
+fn get_vertex_format(
+    normalized: bool,
+    data_type: gltf::accessor::DataType,
+    dimensions: gltf::accessor::Dimensions,
+) -> anyhow::Result<wgpu::VertexFormat> {
     use gltf::accessor::{DataType, Dimensions};
-    match (
-        accessor.normalized(),
-        accessor.data_type(),
-        accessor.dimensions(),
-    ) {
+    Ok(match (normalized, data_type, dimensions) {
         (true, DataType::I8, Dimensions::Vec2) => wgpu::VertexFormat::Snorm8x2,
         (true, DataType::I8, Dimensions::Vec4) => wgpu::VertexFormat::Snorm8x4,
         (true, DataType::U8, Dimensions::Vec2) => wgpu::VertexFormat::Unorm8x2,
@@ -877,6 +930,35 @@ fn get_vertex_format(accessor: &gltf::Accessor) -> wgpu::VertexFormat {
         (_, DataType::F32, Dimensions::Vec2) => wgpu::VertexFormat::Float32x2,
         (_, DataType::F32, Dimensions::Vec3) => wgpu::VertexFormat::Float32x3,
         (_, DataType::F32, Dimensions::Vec4) => wgpu::VertexFormat::Float32x4,
-        _ => unimplemented!(),
+        _ => anyhow::bail!(
+            "Unsupported accessor format: normalized={normalized}, data_type={data_type:?}, dimensions={dimensions:?}"
+        ),
+    })
+}
+
+#[cfg(test)]
+mod get_vertex_format_tests {
+    use super::get_vertex_format;
+    use gltf::accessor::{DataType, Dimensions};
+
+    #[test]
+    fn maps_known_formats() {
+        assert_eq!(
+            get_vertex_format(true, DataType::U8, Dimensions::Vec4).unwrap(),
+            wgpu::VertexFormat::Unorm8x4
+        );
+        assert_eq!(
+            get_vertex_format(false, DataType::U32, Dimensions::Vec3).unwrap(),
+            wgpu::VertexFormat::Uint32x3
+        );
+        assert_eq!(
+            get_vertex_format(false, DataType::F32, Dimensions::Vec4).unwrap(),
+            wgpu::VertexFormat::Float32x4
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_combination() {
+        assert!(get_vertex_format(false, DataType::I8, Dimensions::Vec3).is_err());
     }
 }
