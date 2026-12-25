@@ -1,7 +1,7 @@
 //! Since I mostly want to do my own rendering, very little actually happens in the top level `App` struct. Instead,
 //! most of the rendering logic actually happens in `renderer.rs`
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
 
 use eframe::{
@@ -37,7 +37,11 @@ pub struct RendererApp {
     asset: Arc<RwLock<Option<Asset>>>,
 
     asset_list: Arc<RwLock<Vec<ModelLinkInfo>>>,
+
+    tag_filter: BTreeSet<String>,
+
     load_status: Arc<Mutex<LoadStatus>>,
+
     egui_ctx: egui::Context,
 }
 
@@ -62,10 +66,6 @@ impl RendererApp {
                 .await;
                 match assets {
                     Ok(assets) => {
-                        let assets = assets
-                            .into_iter()
-                            .filter(|m| m.tags.iter().any(|t| *t == "core"))
-                            .collect();
                         if let Ok(mut writer) = asset_list.write() {
                             *writer = assets;
                         };
@@ -103,6 +103,7 @@ impl RendererApp {
             skybox,
             asset: Arc::new(RwLock::new(None)),
             asset_list,
+            tag_filter: BTreeSet::from(["core".to_owned()]),
             load_status,
             egui_ctx: cc.egui_ctx.clone(),
         };
@@ -267,12 +268,37 @@ impl RendererApp {
         }
     }
 
-    fn show_scene_menu(&self, render_state: &eframe::egui_wgpu::RenderState, ui: &mut egui::Ui) {
+    fn show_scene_menu(
+        &mut self,
+        render_state: &eframe::egui_wgpu::RenderState,
+        ui: &mut egui::Ui,
+    ) {
         if let Ok(asset_list) = self.asset_list.read().as_deref()
             && !asset_list.is_empty()
         {
+            let all_tags: BTreeSet<&str> = asset_list
+                .iter()
+                .flat_map(|model| model.tags.iter().map(String::as_str))
+                .collect();
+            ui.horizontal_wrapped(|ui| {
+                for tag in all_tags {
+                    let mut selected = self.tag_filter.contains(tag);
+                    if ui.toggle_value(&mut selected, tag).changed() {
+                        if selected {
+                            self.tag_filter.insert(tag.to_owned());
+                        } else {
+                            self.tag_filter.remove(tag);
+                        }
+                    }
+                }
+            });
+            ui.separator();
+
             egui::ScrollArea::vertical().show(ui, |ui| {
-                for model in asset_list.iter() {
+                let visible_models = asset_list
+                    .iter()
+                    .filter(|model| model.tags.iter().any(|tag| self.tag_filter.contains(tag)));
+                for model in visible_models {
                     ui.menu_button(&model.label, |ui| {
                         for (variant, file) in &model.variants {
                             if ui.button(variant).clicked() {
@@ -281,6 +307,9 @@ impl RendererApp {
                                     .join(&format!("{}/{}/{}", model.name, variant, file))
                                     .unwrap();
                                 self.start_loading(render_state, url);
+
+                                // The Asset menu ignores clicks inside it so the tag toggles stay usable, so close it here.
+                                ui.close();
                             }
                         }
                     });
@@ -300,9 +329,15 @@ impl eframe::App for RendererApp {
 
         egui::Panel::top("top_panel").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("Asset", |ui| {
-                    self.show_scene_menu(render_state, ui);
-                });
+                egui::containers::menu::MenuButton::new("Asset")
+                    .config(
+                        // Change the closing behavior so clicking a button doesn't close the menu
+                        egui::containers::menu::MenuConfig::new()
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                    )
+                    .ui(ui, |ui| {
+                        self.show_scene_menu(render_state, ui);
+                    });
 
                 ui.menu_button("Camera", |ui| self.camera.params.run_ui(ui));
 
