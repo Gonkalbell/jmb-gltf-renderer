@@ -98,9 +98,11 @@ struct PrimitiveIndexData {
     buffer_slice: OwnedBufferSlice,
 }
 
-pub struct LoadingProgress {
-    pub loaded: usize,
-    pub total: usize,
+#[derive(Clone)]
+pub enum LoadStatus {
+    Idle,
+    Loading { loaded: usize, total: usize },
+    Failed(String),
 }
 
 pub async fn load_asset(
@@ -108,13 +110,15 @@ pub async fn load_asset(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     color_format: wgpu::TextureFormat,
-    loading_progress: Arc<Mutex<LoadingProgress>>,
+    load_status: Arc<Mutex<LoadStatus>>,
 ) -> anyhow::Result<Asset> {
-    if let Ok(mut loading_progress) = loading_progress.lock() {
-        loading_progress.loaded = 0;
-        loading_progress.total = 1;
+    if let Ok(mut load_status) = load_status.lock() {
+        *load_status = LoadStatus::Loading {
+            loaded: 0,
+            total: 0,
+        };
     }
-    let gltf_file = gltf::Gltf::from_slice(&request_data(&url, loading_progress.clone()).await?)?;
+    let gltf_file = gltf::Gltf::from_slice(&request_data(&url, load_status.clone()).await?)?;
     let doc = gltf_file.document;
 
     let mut buffer_contents =
@@ -122,7 +126,7 @@ pub async fn load_asset(
             use gltf::buffer::Source;
             let contents = match doc_buffer.source() {
                 Source::Bin => Vec::new(),
-                Source::Uri(uri) => request_data(&url.join(uri)?, loading_progress.clone()).await?,
+                Source::Uri(uri) => request_data(&url.join(uri)?, load_status.clone()).await?,
             };
             Ok::<_, anyhow::Error>(contents)
         }))
@@ -158,15 +162,8 @@ pub async fn load_asset(
 
     fixup_u8_index_buffers(&doc, &buffer_contents, &buffers, &mut buffer_slices, device);
 
-    let textures = generate_textures(
-        &url,
-        device,
-        queue,
-        &loading_progress,
-        &doc,
-        &buffer_contents,
-    )
-    .await?;
+    let textures =
+        generate_textures(&url, device, queue, &load_status, &doc, &buffer_contents).await?;
 
     let samplers: Vec<_> = doc
         .samplers()
@@ -289,8 +286,8 @@ pub async fn load_asset(
         writeln!(&mut asset_info, "generator: {}", generator)?;
     }
 
-    if let Ok(mut loading_progress) = loading_progress.lock() {
-        loading_progress.loaded = loading_progress.total;
+    if let Ok(mut load_status) = load_status.lock() {
+        *load_status = LoadStatus::Idle;
     }
 
     log::info!("finished loading {}", url);
@@ -350,15 +347,19 @@ mod u8_indices_to_u16_tests {
     }
 }
 
-async fn request_data(
-    url: &Url,
-    loading_progress: Arc<Mutex<LoadingProgress>>,
-) -> anyhow::Result<Vec<u8>> {
-    if let Ok(mut loading_progress) = loading_progress.lock() {
-        loading_progress.total += 1;
+async fn request_data(url: &Url, load_status: Arc<Mutex<LoadStatus>>) -> anyhow::Result<Vec<u8>> {
+    if let Ok(mut load_status) = load_status.lock()
+        && let LoadStatus::Loading { total, .. } = &mut *load_status
+    {
+        *total += 1;
     }
     let data = match url.scheme() {
-        "http" | "https" => reqwest::get(url.clone()).await?.bytes().await?.to_vec(),
+        "http" | "https" => reqwest::get(url.clone())
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?
+            .to_vec(),
         #[cfg(not(target_family = "wasm"))]
         "file" => {
             let path = url
@@ -376,8 +377,10 @@ async fn request_data(
         }
         other => anyhow::bail!("Unsupported scheme: {}", other),
     };
-    if let Ok(mut loading_progress) = loading_progress.lock() {
-        loading_progress.loaded += 1;
+    if let Ok(mut load_status) = load_status.lock()
+        && let LoadStatus::Loading { loaded, .. } = &mut *load_status
+    {
+        *loaded += 1;
     }
     Ok(data)
 }
@@ -386,7 +389,7 @@ async fn generate_textures(
     url: &Url,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    loading_progress: &Arc<Mutex<LoadingProgress>>,
+    load_status: &Arc<Mutex<LoadStatus>>,
     doc: &gltf::Document,
     buffer_contents: &[Vec<u8>],
 ) -> Result<Vec<wgpu::Texture>, anyhow::Error> {
@@ -401,7 +404,7 @@ async fn generate_textures(
                 Cow::Borrowed(contents)
             }
             Source::Uri { uri, .. } => {
-                let data = request_data(&url.join(uri)?, loading_progress.clone()).await?;
+                let data = request_data(&url.join(uri)?, load_status.clone()).await?;
                 Cow::Owned(data)
             }
         };

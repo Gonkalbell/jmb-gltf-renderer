@@ -14,7 +14,7 @@ use serde::Deserialize;
 
 use crate::{
     ASSETS_BASE_URL,
-    asset::{self, Asset, LoadingProgress},
+    asset::{self, Asset, LoadStatus},
     camera::ArcBallCamera,
     skybox::Skybox,
 };
@@ -37,22 +37,26 @@ pub struct RendererApp {
     asset: Arc<RwLock<Option<Asset>>>,
 
     asset_list: Arc<RwLock<Vec<ModelLinkInfo>>>,
-    loading_progress: Arc<Mutex<LoadingProgress>>,
+    load_status: Arc<Mutex<LoadStatus>>,
+    egui_ctx: egui::Context,
 }
 
 impl RendererApp {
     /// Called once before the first frame.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let load_status = Arc::new(Mutex::new(LoadStatus::Idle));
         let asset_list = Arc::new(RwLock::new(Vec::new()));
         {
             let asset_list = asset_list.clone();
+            let load_status = load_status.clone();
+            let egui_ctx = cc.egui_ctx.clone();
             crate::spawn(async move {
                 let url = Url::parse(ASSETS_BASE_URL)
                     .unwrap()
                     .join("model-index.json")
                     .unwrap();
                 let assets = async {
-                    let response = reqwest::get(url).await?;
+                    let response = reqwest::get(url).await?.error_for_status()?;
                     anyhow::Ok(response.json::<Vec<ModelLinkInfo>>().await?)
                 }
                 .await;
@@ -66,15 +70,17 @@ impl RendererApp {
                             *writer = assets;
                         };
                     }
-                    Err(e) => log::error!("failed to load model index: {e:#}"),
+                    Err(e) => {
+                        let message = format!("failed to load model index: {e:#}");
+                        log::error!("{message}");
+                        if let Ok(mut load_status) = load_status.lock() {
+                            *load_status = LoadStatus::Failed(message);
+                        }
+                    }
                 }
+                egui_ctx.request_repaint();
             });
         }
-
-        let loading_progress = Arc::new(Mutex::new(LoadingProgress {
-            loaded: 1,
-            total: 1,
-        }));
 
         // Initialize the renderer
         let wgpu_render_state = cc
@@ -97,7 +103,8 @@ impl RendererApp {
             skybox,
             asset: Arc::new(RwLock::new(None)),
             asset_list,
-            loading_progress,
+            load_status,
+            egui_ctx: cc.egui_ctx.clone(),
         };
 
         const DEFAULT_ASSET: &str = "AntiqueCamera/glTF-Binary/AntiqueCamera.glb";
@@ -113,7 +120,8 @@ impl RendererApp {
     /// Loads asset at `url` in the background. Replace the current asset if loading succeeds, and keep the old asset if it fails
     fn start_loading(&self, render_state: &RenderState, url: Url) {
         let asset = self.asset.clone();
-        let loading_progress = self.loading_progress.clone();
+        let load_status = self.load_status.clone();
+        let egui_ctx = self.egui_ctx.clone();
         let RenderState {
             device,
             queue,
@@ -126,7 +134,7 @@ impl RendererApp {
                 &device,
                 &queue,
                 target_format,
-                loading_progress,
+                load_status.clone(),
             )
             .await
             {
@@ -135,8 +143,15 @@ impl RendererApp {
                         *writer = Some(loaded_asset);
                     };
                 }
-                Err(e) => log::error!("failed to load {url}: {e:#}"),
+                Err(e) => {
+                    let message = format!("failed to load {url}: {e:#}");
+                    log::error!("{message}");
+                    if let Ok(mut load_status) = load_status.lock() {
+                        *load_status = LoadStatus::Failed(message);
+                    }
+                }
             }
+            egui_ctx.request_repaint();
         });
     }
 
@@ -161,12 +176,13 @@ impl RendererApp {
                         ui.label("(none)");
                     }
                     for (name, feature) in adapter_features.iter_names() {
-                        let mark = if device_features.contains(feature) {
-                            "✔"
+                        // Bold italic marks the features the device actually enabled.
+                        let text = RichText::new(name).monospace();
+                        if device_features.contains(feature) {
+                            ui.label(text.strong().italics());
                         } else {
-                            " "
-                        };
-                        ui.label(RichText::new(format!("{mark} {name}")).monospace());
+                            ui.label(text);
+                        }
                     }
                 });
             });
@@ -293,20 +309,43 @@ impl eframe::App for RendererApp {
                 ui.menu_button("Info", |ui| {
                     self.show_info_menu(render_state, ui);
                 });
-                if let Ok(loading_progress) = self.loading_progress.try_lock()
-                    && loading_progress.loaded != loading_progress.total
-                {
-                    let progress = loading_progress.loaded as f32 / loading_progress.total as f32;
-                    egui::ProgressBar::new(progress)
-                        .text(format!(
-                            "loading {} / {}",
-                            loading_progress.loaded, loading_progress.total
-                        ))
-                        .animate(true)
-                        .ui(ui);
-                }
             });
         });
+
+        // show a loading popup with at snapshot of the loading status
+        let load_status = self
+            .load_status
+            .try_lock()
+            .map(|load_status| load_status.clone())
+            .unwrap_or(LoadStatus::Idle);
+        if !matches!(load_status, LoadStatus::Idle) {
+            egui::Window::new("Load status")
+                .title_bar(false)
+                .resizable(false)
+                .collapsible(false)
+                .anchor(egui::Align2::RIGHT_BOTTOM, -ui.spacing().item_spacing)
+                .max_width(ui.ctx().content_rect().width() * 0.4)
+                .show(ui.ctx(), |ui| match &load_status {
+                    LoadStatus::Idle => {}
+                    LoadStatus::Loading { loaded, total } => {
+                        egui::ProgressBar::new(*loaded as f32 / *total as f32)
+                            .text(format!("loading {loaded} / {total}"))
+                            .animate(true)
+                            .ui(ui);
+                    }
+                    LoadStatus::Failed(message) => {
+                        let error_color = ui.visuals().error_fg_color;
+                        ui.colored_label(error_color, message);
+                        // Only clear the error it showed: a load may have started since the snapshot.
+                        if ui.button("Dismiss").clicked()
+                            && let Ok(mut current) = self.load_status.lock()
+                            && matches!(*current, LoadStatus::Failed(_))
+                        {
+                            *current = LoadStatus::Idle;
+                        }
+                    }
+                });
+        }
 
         let response = egui::CentralPanel::default()
             .show(ui, |ui| {
