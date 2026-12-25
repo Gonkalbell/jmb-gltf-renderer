@@ -101,8 +101,7 @@ impl RendererApp {
                     .unwrap()
                     .join("AntiqueCamera/glTF-Binary/AntiqueCamera.glb")
                     .unwrap();
-                match asset::load_asset(url, &device, &queue, target_format, loading_progress)
-                    .await
+                match asset::load_asset(url, &device, &queue, target_format, loading_progress).await
                 {
                     Ok(loaded_asset) => {
                         if let Ok(mut writer) = asset.write() {
@@ -136,6 +135,23 @@ impl RendererApp {
             ui.label(format!("driver: {}", info.driver));
             ui.label(format!("driver info: {}", info.driver_info));
             ui.label(format!("type: {:?}", info.device_type));
+            ui.menu_button("Features", |ui| {
+                let adapter_features = render_state.adapter.features();
+                let device_features = render_state.device.features();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if adapter_features.is_empty() {
+                        ui.label("(none)");
+                    }
+                    for (name, feature) in adapter_features.iter_names() {
+                        let mark = if device_features.contains(feature) {
+                            "✔"
+                        } else {
+                            " "
+                        };
+                        ui.label(RichText::new(format!("{mark} {name}")).monospace());
+                    }
+                });
+            });
         });
         ui.menu_button("Counters", |ui| {
             let counters = render_state.device.get_internal_counters().hal;

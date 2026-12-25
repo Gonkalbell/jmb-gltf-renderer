@@ -343,7 +343,10 @@ mod u8_indices_to_u16_tests {
 
     #[test]
     fn widens_each_byte() {
-        assert_eq!(u8_indices_to_u16(&[0u8, 1, 255, 128]), vec![0u16, 1, 255, 128]);
+        assert_eq!(
+            u8_indices_to_u16(&[0u8, 1, 255, 128]),
+            vec![0u16, 1, 255, 128]
+        );
     }
 }
 
