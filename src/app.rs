@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use eframe::{
     egui::{self, RichText, Widget},
-    egui_wgpu::{self, CallbackTrait, RenderState},
+    egui_wgpu::{CallbackTrait, RenderState},
 };
 use puffin::profile_function;
 use reqwest::Url;
@@ -92,34 +92,52 @@ impl RendererApp {
         let camera = ArcBallCamera::new(&device);
         let skybox = Skybox::new(&device, &queue, target_format);
 
-        let asset = Arc::new(RwLock::new(None));
-        {
-            let loading_progress = loading_progress.clone();
-            let asset = asset.clone();
-            crate::spawn(async move {
-                let url = Url::parse(ASSETS_BASE_URL)
-                    .unwrap()
-                    .join("AntiqueCamera/glTF-Binary/AntiqueCamera.glb")
-                    .unwrap();
-                match asset::load_asset(url, &device, &queue, target_format, loading_progress).await
-                {
-                    Ok(loaded_asset) => {
-                        if let Ok(mut writer) = asset.write() {
-                            *writer = Some(loaded_asset);
-                        };
-                    }
-                    Err(e) => log::error!("failed to load initial asset: {e:#}"),
-                }
-            });
-        }
-
-        Self {
+        let app = Self {
             camera,
             skybox,
-            asset,
+            asset: Arc::new(RwLock::new(None)),
             asset_list,
             loading_progress,
-        }
+        };
+
+        const DEFAULT_ASSET: &str = "AntiqueCamera/glTF-Binary/AntiqueCamera.glb";
+        let default_url = Url::parse(ASSETS_BASE_URL)
+            .unwrap()
+            .join(DEFAULT_ASSET)
+            .unwrap();
+        app.start_loading(wgpu_render_state, default_url);
+
+        app
+    }
+
+    /// Loads asset at `url` in the background. Replace the current asset if loading succeeds, and keep the old asset if it fails
+    fn start_loading(&self, render_state: &RenderState, url: Url) {
+        let asset = self.asset.clone();
+        let loading_progress = self.loading_progress.clone();
+        let RenderState {
+            device,
+            queue,
+            target_format,
+            ..
+        } = render_state.clone();
+        crate::spawn(async move {
+            match asset::load_asset(
+                url.clone(),
+                &device,
+                &queue,
+                target_format,
+                loading_progress,
+            )
+            .await
+            {
+                Ok(loaded_asset) => {
+                    if let Ok(mut writer) = asset.write() {
+                        *writer = Some(loaded_asset);
+                    };
+                }
+                Err(e) => log::error!("failed to load {url}: {e:#}"),
+            }
+        });
     }
 
     fn show_info_menu(&self, render_state: &eframe::egui_wgpu::RenderState, ui: &mut egui::Ui) {
@@ -242,36 +260,11 @@ impl RendererApp {
                     ui.menu_button(&model.label, |ui| {
                         for (variant, file) in &model.variants {
                             if ui.button(variant).clicked() {
-                                let asset = self.asset.clone();
-                                let egui_wgpu::RenderState {
-                                    device,
-                                    queue,
-                                    target_format,
-                                    ..
-                                } = render_state.clone();
                                 let url = Url::parse(ASSETS_BASE_URL)
                                     .unwrap()
                                     .join(&format!("{}/{}/{}", model.name, variant, file))
                                     .unwrap();
-                                let loading_progress = self.loading_progress.clone();
-                                crate::spawn(async move {
-                                    match asset::load_asset(
-                                        url,
-                                        &device,
-                                        &queue,
-                                        target_format,
-                                        loading_progress,
-                                    )
-                                    .await
-                                    {
-                                        Ok(loaded_asset) => {
-                                            if let Ok(mut writer) = asset.write() {
-                                                *writer = Some(loaded_asset);
-                                            };
-                                        }
-                                        Err(e) => log::error!("failed to load asset: {e:#}"),
-                                    }
-                                });
+                                self.start_loading(render_state, url);
                             }
                         }
                     });
