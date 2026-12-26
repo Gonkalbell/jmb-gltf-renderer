@@ -46,8 +46,8 @@ pub struct RendererApp {
 }
 
 impl RendererApp {
-    /// Called once before the first frame.
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    /// Called once before the first frame. `startup_asset` replaces the default asset, if given.
+    pub fn new(cc: &eframe::CreationContext<'_>, startup_asset: Option<Url>) -> Self {
         let load_status = Arc::new(Mutex::new(LoadStatus::Idle));
         let asset_list = Arc::new(RwLock::new(Vec::new()));
         {
@@ -109,11 +109,13 @@ impl RendererApp {
         };
 
         const DEFAULT_ASSET: &str = "AntiqueCamera/glTF-Binary/AntiqueCamera.glb";
-        let default_url = Url::parse(ASSETS_BASE_URL)
-            .unwrap()
-            .join(DEFAULT_ASSET)
-            .unwrap();
-        app.start_loading(wgpu_render_state, default_url);
+        let startup_url = startup_asset.unwrap_or_else(|| {
+            Url::parse(ASSETS_BASE_URL)
+                .unwrap()
+                .join(DEFAULT_ASSET)
+                .unwrap()
+        });
+        app.start_loading(wgpu_render_state, startup_url);
 
         app
     }
@@ -380,6 +382,26 @@ impl eframe::App for RendererApp {
                         }
                     }
                 });
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = ui.ctx().input(|input| {
+            input
+                .raw
+                .dropped_files
+                .first()
+                .map(|file| file.path().to_owned())
+        }) {
+            match Url::from_file_path(&path) {
+                Ok(url) => self.start_loading(render_state, url),
+                Err(()) => {
+                    let message = format!("can't turn {} into a file URL", path.display());
+                    log::error!("{message}");
+                    if let Ok(mut load_status) = self.load_status.lock() {
+                        *load_status = LoadStatus::Failed(message);
+                    }
+                }
+            }
         }
 
         let response = egui::CentralPanel::default()

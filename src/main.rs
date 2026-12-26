@@ -9,6 +9,18 @@ async fn main() -> eframe::Result {
 
     env_logger::init(); // Log to stderr (if you run with `RUST_LOG=debug`).
 
+    // An optional argument names an asset to open instead of the default: a local path or a URL.
+    let startup_asset = std::env::args().nth(1).and_then(|arg| {
+        let url = match std::fs::canonicalize(&arg) {
+            Ok(path) => reqwest::Url::from_file_path(path).ok(),
+            Err(_) => reqwest::Url::parse(&arg).ok(),
+        };
+        if url.is_none() {
+            log::error!("{arg:?} is neither an existing file nor a URL");
+        }
+        url
+    });
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_icon(
             // NOTE: Adding an icon is optional
@@ -22,7 +34,12 @@ async fn main() -> eframe::Result {
     eframe::run_native(
         "eframe template",
         native_options,
-        Box::new(|cc| Ok(Box::new(jmb_gltf_renderer::RendererApp::new(cc)))),
+        Box::new(move |cc| {
+            Ok(Box::new(jmb_gltf_renderer::RendererApp::new(
+                cc,
+                startup_asset,
+            )))
+        }),
     )
 }
 
@@ -56,7 +73,7 @@ fn main() {
             .start(
                 canvas,
                 web_options,
-                Box::new(|cc| Ok(Box::new(jmb_gltf_renderer::RendererApp::new(cc)))),
+                Box::new(|cc| Ok(Box::new(jmb_gltf_renderer::RendererApp::new(cc, None)))),
             )
             .await;
 
